@@ -319,8 +319,13 @@ async fn list_models() -> Json<Value> {
         "object": "list",
         "data": [
             { "id": "my-gemini-model", "object": "model", "owned_by": "naveed" },
-            { "id": "gemini-2.5-flash", "object": "model", "owned_by": "naveed" },
-            { "id": "gemini-2.5-pro", "object": "model", "owned_by": "naveed" }
+            { "id": "gemini-4-carbon", "object": "model", "owned_by": "google" },
+            { "id": "gemini-4-neon", "object": "model", "owned_by": "google" },
+            { "id": "gemini-helium", "object": "model", "owned_by": "google" },
+            { "id": "gemini-4-hydrogen", "object": "model", "owned_by": "google" },
+            { "id": "gemini-3.8-flash", "object": "model", "owned_by": "google" },
+            { "id": "gemini-3.1-pro-preview", "object": "model", "owned_by": "google" },
+            { "id": "gemini-3.5-flash-lite", "object": "model", "owned_by": "google" }
         ]
     }))
 }
