@@ -1,5 +1,8 @@
+mod openai;
+
 use axum::{
-    extract::{Request, State},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Request, State},
     http::{header::AUTHORIZATION, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -11,10 +14,19 @@ use reqwest::{
     header::{HeaderMap, HeaderValue, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT},
     Client,
 };
-use serde::{Deserialize, Serialize};
+use openai::{settled, split, without_marks, ChatRequest};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{env, fs, sync::Arc};
-use tokio::sync::RwLock;
+use std::{
+    convert::Infallible,
+    env, fs,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{mpsc, RwLock};
 
 #[derive(Deserialize)]
 struct CookieConfig {
@@ -42,69 +54,29 @@ struct AppState {
     tokens: RwLock<SessionTokens>,
 }
 
-#[derive(Deserialize)]
-struct ChatMessage {
-    role: String,
-    content: String,
-}
-
-#[derive(Deserialize)]
-struct ChatCompletionRequest {
-    #[serde(default = "default_model")]
-    model: String,
-    messages: Vec<ChatMessage>,
-}
-
-fn default_model() -> String {
-    "my-gemini-model".to_string()
-}
-
-#[derive(Serialize)]
-struct ChatCompletionResponse {
-    id: String,
-    object: String,
-    model: String,
-    choices: Vec<Choice>,
-}
-
-#[derive(Serialize)]
-struct Choice {
-    index: usize,
-    message: ResponseMessage,
-    finish_reason: String,
-}
-
-#[derive(Serialize)]
-struct ResponseMessage {
-    role: String,
-    content: String,
-}
-
 async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
-    if !state.api_key.is_empty() {
-        let expected = format!("Bearer {}", state.api_key);
-        let provided = req
-            .headers()
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+    let expected = format!("Bearer {}", state.api_key);
+    let provided = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
 
-        if provided != expected {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "error": {
-                        "message": "Invalid API key. Pass Authorization: Bearer <YOUR_API_KEY>",
-                        "type": "invalid_request_error"
-                    }
-                })),
-            )
-                .into_response();
-        }
+    if provided != expected {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": {
+                    "message": "Invalid API key. Pass Authorization: Bearer <YOUR_API_KEY>",
+                    "type": "invalid_request_error"
+                }
+            })),
+        )
+            .into_response();
     }
     next.run(req).await
 }
@@ -154,60 +126,25 @@ async fn fetch_session_tokens(http: &Client, cookie_header: &str) -> Result<Sess
     })
 }
 
-fn parse_gemini_stream(raw: &str) -> Result<String, String> {
-    let mut best_text = String::new();
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
-            continue;
-        }
-        let Ok(outer) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(frames) = outer.as_array() else {
-            continue;
-        };
-
-        for frame in frames {
-            let Some(arr) = frame.as_array() else {
-                continue;
-            };
-            if arr.first().and_then(|v| v.as_str()) != Some("wrb.fr") {
-                continue;
-            }
-            let Some(inner_str) = arr.get(2).and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Ok(inner) = serde_json::from_str::<Value>(inner_str) else {
-                continue;
-            };
-
-            if let Some(text) = inner
-                .get(4)
-                .and_then(|v| v.get(0))
-                .and_then(|v| v.get(1))
-                .and_then(|v| v.get(0))
-                .and_then(|v| v.as_str())
-            {
-                if text.len() >= best_text.len() {
-                    best_text = text.to_string();
-                }
-            }
-        }
-    }
-
-    if best_text.is_empty() {
-        Err(format!(
-            "No assistant text parsed from Gemini response (first 300 chars): {}",
-            &raw.chars().take(300).collect::<String>()
-        ))
-    } else {
-        Ok(best_text)
-    }
+/// The answer so far in one line of Gemini's reply. Each line repeats all of it.
+fn answer_in(line: &str) -> Option<String> {
+    let outer = serde_json::from_str::<Value>(line.trim()).ok()?;
+    outer
+        .as_array()?
+        .iter()
+        .filter(|frame| frame[0] == "wrb.fr")
+        .filter_map(|frame| serde_json::from_str::<Value>(frame[2].as_str()?).ok())
+        .filter_map(|inner| Some(inner[4][0][1][0].as_str()?.to_string()))
+        .max_by_key(String::len)
 }
 
-async fn send_gemini_prompt(state: &AppState, prompt: &str) -> Result<String, String> {
+/// Asks Gemini and calls `grew` with the whole answer each time it gets longer.
+/// Stops when `grew` says that nobody is listening any more.
+async fn send_gemini_prompt(
+    state: &AppState,
+    prompt: &str,
+    mut grew: impl FnMut(&str) -> bool,
+) -> Result<String, String> {
     let (snlm0e, bl, f_sid, req_id) = {
         let mut guard = state.tokens.write().await;
         guard.req_id += 100000;
@@ -281,7 +218,7 @@ async fn send_gemini_prompt(state: &AppState, prompt: &str) -> Result<String, St
         HeaderValue::from_str(&state.cookie_header).map_err(|e| e.to_string())?,
     );
 
-    let resp = state
+    let mut resp = state
         .http
         .post(&url)
         .headers(headers)
@@ -291,19 +228,44 @@ async fn send_gemini_prompt(state: &AppState, prompt: &str) -> Result<String, St
         .map_err(|e| format!("StreamGenerate request failed: {e}"))?;
 
     let status = resp.status();
-    let raw_text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed reading StreamGenerate body: {e}"))?;
-
     if !status.is_success() {
-        return Err(format!(
-            "Gemini HTTP {status}: {}",
-            &raw_text.chars().take(300).collect::<String>()
-        ));
+        let said = resp.text().await.unwrap_or_default();
+        return Err(format!("Gemini HTTP {status}: {}", said.chars().take(300).collect::<String>()));
     }
 
-    parse_gemini_stream(&raw_text)
+    let (mut waiting, mut answer, mut start) = (Vec::new(), String::new(), String::new());
+    loop {
+        let chunk = resp.chunk().await.map_err(|e| format!("Failed reading StreamGenerate body: {e}"))?;
+        let ended = chunk.is_none();
+        waiting.extend_from_slice(&chunk.unwrap_or_default());
+        if ended {
+            waiting.push(b'\n');
+        }
+        // Chunks cut lines and letters anywhere, so only whole lines are read.
+        while let Some(end) = waiting.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = waiting.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            if start.len() < 300 {
+                start.push_str(&line);
+            }
+            if let Some(longer) = answer_in(&line).filter(|a| a.len() > answer.len()) {
+                answer = longer;
+                if !grew(&answer) {
+                    return Ok(answer);
+                }
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    if answer.is_empty() {
+        return Err(format!(
+            "No assistant text parsed from Gemini response (first 300 chars): {}",
+            start.chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(answer)
 }
 
 async fn health() -> Json<Value> {
@@ -330,53 +292,122 @@ async fn list_models() -> Json<Value> {
     }))
 }
 
-async fn chat_completions(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ChatCompletionRequest>,
-) -> impl IntoResponse {
-    let Some(last_user_msg) = req.messages.iter().rev().find(|m| m.role == "user") else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "No user message found" })),
-        )
-            .into_response();
-    };
-
-    let reply = match send_gemini_prompt(&state, &last_user_msg.content).await {
-        Ok(text) => Ok(text),
-        Err(_) => match fetch_session_tokens(&state.http, &state.cookie_header).await {
-            Ok(fresh) => {
-                *state.tokens.write().await = fresh;
-                send_gemini_prompt(&state, &last_user_msg.content).await
-            }
-            Err(e) => Err(e),
-        },
-    };
-
-    match reply {
-        Ok(answer) => (
-            StatusCode::OK,
-            Json(ChatCompletionResponse {
-                id: "chatcmpl-my-gemini".to_string(),
-                object: "chat.completion".to_string(),
-                model: req.model,
-                choices: vec![Choice {
-                    index: 0,
-                    message: ResponseMessage {
-                        role: "assistant".to_string(),
-                        content: answer,
-                    },
-                    finish_reason: "stop".to_string(),
-                }],
-            }),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "detail": err })),
-        )
-            .into_response(),
+/// Like `send_gemini_prompt`, once more with a fresh session if nothing came.
+async fn ask(state: &AppState, prompt: &str, mut grew: impl FnMut(&str) -> bool) -> Result<String, String> {
+    let mut began = false;
+    let first = send_gemini_prompt(state, prompt, |text| {
+        began = true;
+        grew(text)
+    })
+    .await;
+    if first.is_ok() || began {
+        return first;
     }
+    *state.tokens.write().await = fetch_session_tokens(&state.http, &state.cookie_header).await?;
+    send_gemini_prompt(state, prompt, grew).await
+}
+
+fn failed(status: StatusCode, why: &str) -> Response {
+    let body = json!({"error": {"message": why, "type": "bridge_error"}});
+    (status, Json(body)).into_response()
+}
+
+static COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// A name nothing else has, for answers and tool calls.
+fn unique(kind: &str) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    format!("{kind}-{now:x}{:x}", COUNT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn tool_calls(calls: &[Value]) -> Vec<Value> {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| json!({"index": index, "id": unique("call"), "type": "function", "function": call}))
+        .collect()
+}
+
+async fn chat_completions(State(state): State<Arc<AppState>>, Json(req): Json<ChatRequest>) -> Response {
+    let Some(prompt) = req.prompt() else {
+        return failed(StatusCode::BAD_REQUEST, "No message to answer");
+    };
+    let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let id = unique("chatcmpl");
+    if req.stream {
+        return stream(state, req, prompt, id, created).await;
+    }
+    let answer = match ask(&state, &prompt, |_| true).await {
+        Ok(answer) => split(&without_marks(&answer), req.offered()),
+        Err(why) => Err(why),
+    };
+    match answer {
+        Ok((text, calls)) => {
+            let mut message = json!({"role": "assistant", "content": text});
+            if !calls.is_empty() {
+                message["tool_calls"] = json!(tool_calls(&calls));
+            }
+            let reason = if calls.is_empty() { "stop" } else { "tool_calls" };
+            Json(json!({"id": id, "object": "chat.completion", "created": created, "model": req.model,
+                "choices": [{"index": 0, "message": message, "finish_reason": reason}]}))
+            .into_response()
+        }
+        Err(why) => failed(StatusCode::BAD_GATEWAY, &why),
+    }
+}
+
+/// The answer while it is being written, in the format of OpenAI's streams.
+async fn stream(state: Arc<AppState>, req: ChatRequest, prompt: String, id: String, created: u64) -> Response {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Result<Value, String>>();
+    let model = req.model.clone();
+    tokio::spawn(async move {
+        let tools = !req.offered().is_empty();
+        let mut sent = String::new();
+        let mut pass_on = |text: &str| {
+            // Gemini sometimes rewrites what it wrote; what is sent is sent.
+            if let Some(new) = text.strip_prefix(sent.as_str()).filter(|new| !new.is_empty()) {
+                let _ = tx.send(Ok(json!({"delta": {"content": new}, "finish_reason": null})));
+                sent = text.to_string();
+            }
+            !tx.is_closed()
+        };
+        let answer = ask(&state, &prompt, |text| pass_on(settled(&without_marks(text), tools))).await;
+        match answer.and_then(|answer| split(&without_marks(&answer), req.offered())) {
+            Ok((text, calls)) => {
+                pass_on(&text);
+                if !calls.is_empty() {
+                    let _ = tx.send(Ok(json!({"delta": {"tool_calls": tool_calls(&calls)}, "finish_reason": null})));
+                }
+                let reason = if calls.is_empty() { "stop" } else { "tool_calls" };
+                let _ = tx.send(Ok(json!({"delta": {}, "finish_reason": reason})));
+            }
+            Err(why) => _ = tx.send(Err(why)),
+        }
+    });
+
+    // A failure before the first word can still be told with a proper status.
+    let first = match rx.recv().await {
+        Some(Ok(first)) => first,
+        Some(Err(why)) => return failed(StatusCode::BAD_GATEWAY, &why),
+        None => return failed(StatusCode::BAD_GATEWAY, "The answer broke off"),
+    };
+    let line = move |mut choice: Value| {
+        choice["index"] = json!(0);
+        let chunk = json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [choice]});
+        format!("data: {chunk}\n\n")
+    };
+    let begin = line(json!({"delta": {"role": "assistant", "content": ""}, "finish_reason": null})) + &line(first);
+    let rest = futures_util::stream::unfold(Some((rx, line)), |open| async {
+        let (mut rx, line) = open?;
+        Some(match rx.recv().await {
+            Some(Ok(choice)) => (line(choice), Some((rx, line))),
+            Some(Err(why)) => (format!("data: {}\n\n", json!({"error": {"message": why, "type": "bridge_error"}})), None),
+            None => ("data: [DONE]\n\n".to_string(), None),
+        })
+    });
+    let body = futures_util::StreamExt::chain(futures_util::stream::iter([begin]), rest);
+    let body = futures_util::StreamExt::map(body, |text| Ok::<_, Infallible>(Bytes::from(text)));
+    ([("content-type", "text/event-stream"), ("cache-control", "no-cache")], Body::from_stream(body)).into_response()
 }
 
 #[tokio::main]
@@ -400,18 +431,22 @@ async fn main() {
         }
     });
 
-    let api_key = env::var("API_KEY").unwrap_or_else(|_| {
-        file_cfg
-            .as_ref()
-            .map(|c| c.api_key.trim().to_string())
-            .unwrap_or_else(|| "sk-my-gemini-secret-2026".to_string())
-    });
+    // Without a key anyone could use this account, so there is no default.
+    let api_key = env::var("API_KEY")
+        .ok()
+        .or_else(|| file_cfg.as_ref().map(|c| c.api_key.clone()))
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .expect("Set the API_KEY env var, or api_key in gemini_cookies.json");
 
     let port = env::var("PORT").unwrap_or_else(|_| "8000".to_string());
-    let bind_addr = format!("0.0.0.0:{port}");
+    let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let bind_addr = format!("{host}:{port}");
 
     let http = Client::builder()
         .cookie_store(true)
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(180))
         .build()
         .expect("Failed to build HTTP client");
 
@@ -439,7 +474,8 @@ async fn main() {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
-        ));
+        ))
+        .layer(DefaultBodyLimit::max(20 * 1024 * 1024));
 
     let app = Router::new()
         .route("/", get(health))
