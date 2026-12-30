@@ -90,6 +90,7 @@ async fn fetch_session_tokens(http: &Client, google: &str, cookie_header: &str) 
     let resp = http
         .get(format!("{google}/app"))
         .header(COOKIE, cookie_header)
+        .header("X-Same-Domain", "1")
         .header(
             USER_AGENT,
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
@@ -99,6 +100,7 @@ async fn fetch_session_tokens(http: &Client, google: &str, cookie_header: &str) 
         .and_then(|resp| resp.error_for_status())
         .map_err(|e| format!("Failed to reach gemini.google.com: {e}"))?;
 
+    let final_url = resp.url().to_string();
     let html = resp
         .text()
         .await
@@ -109,6 +111,10 @@ async fn fetch_session_tokens(http: &Client, google: &str, cookie_header: &str) 
         .captures(&html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string());
+
+    if snlm0e.is_none() {
+        eprintln!("[RustGeminiBridge] WARNING: SNlM0e missing (final_url={final_url})");
+    }
 
     let re_bl = Regex::new(r#""cfb2h"\s*:\s*"([^"]+)""#).unwrap();
     let bl = re_bl
@@ -206,10 +212,17 @@ async fn send_gemini_prompt(
     ]);
 
     let f_req = json!([null, inner_payload.to_string()]).to_string();
-    let mut form_body = format!("f.req={}&", urlencoding::encode(&f_req));
-    if let Some(at) = snlm0e {
-        form_body.push_str(&format!("at={}&", urlencoding::encode(&at)));
-    }
+    let Some(at) = snlm0e else {
+        return Err(
+            "Missing SNlM0e XSRF token: session cookie expired or proxy region blocked login"
+                .to_string(),
+        );
+    };
+    let form_body = format!(
+        "f.req={}&at={}&",
+        urlencoding::encode(&f_req),
+        urlencoding::encode(&at)
+    );
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -218,6 +231,7 @@ async fn send_gemini_prompt(
     );
     headers.insert(ORIGIN, HeaderValue::from_static("https://gemini.google.com"));
     headers.insert(REFERER, HeaderValue::from_static("https://gemini.google.com/"));
+    headers.insert("X-Same-Domain", HeaderValue::from_static("1"));
     headers.insert(
         USER_AGENT,
         HeaderValue::from_static(
@@ -521,7 +535,6 @@ async fn main() {
     let bind_addr = format!("{host}:{port}");
 
     let http = Client::builder()
-        .cookie_store(true)
         .read_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(180))
         .build()
