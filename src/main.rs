@@ -1,3 +1,4 @@
+mod cookies;
 mod openai;
 
 use axum::{
@@ -40,6 +41,7 @@ struct CookieConfig {
     api_key: String,
 }
 
+#[derive(Default)]
 struct SessionTokens {
     snlm0e: Option<String>,
     bl: String,
@@ -49,7 +51,10 @@ struct SessionTokens {
 
 struct AppState {
     http: Client,
-    cookie_header: String,
+    /// Where Gemini is. Tests put their own in its place.
+    google: String,
+    /// Empty until somebody has signed in.
+    cookie_header: RwLock<String>,
     api_key: String,
     tokens: RwLock<SessionTokens>,
 }
@@ -81,9 +86,9 @@ async fn auth_middleware(
     next.run(req).await
 }
 
-async fn fetch_session_tokens(http: &Client, cookie_header: &str) -> Result<SessionTokens, String> {
+async fn fetch_session_tokens(http: &Client, google: &str, cookie_header: &str) -> Result<SessionTokens, String> {
     let resp = http
-        .get("https://gemini.google.com/app")
+        .get(format!("{google}/app"))
         .header(COOKIE, cookie_header)
         .header(
             USER_AGENT,
@@ -91,6 +96,7 @@ async fn fetch_session_tokens(http: &Client, cookie_header: &str) -> Result<Sess
         )
         .send()
         .await
+        .and_then(|resp| resp.error_for_status())
         .map_err(|e| format!("Failed to reach gemini.google.com: {e}"))?;
 
     let html = resp
@@ -145,6 +151,10 @@ async fn send_gemini_prompt(
     prompt: &str,
     mut grew: impl FnMut(&str) -> bool,
 ) -> Result<String, String> {
+    let cookie_header = state.cookie_header.read().await.clone();
+    if cookie_header.is_empty() {
+        return Err(NO_LOGIN.to_string());
+    }
     let (snlm0e, bl, f_sid, req_id) = {
         let mut guard = state.tokens.write().await;
         guard.req_id += 100000;
@@ -157,7 +167,8 @@ async fn send_gemini_prompt(
     };
 
     let url = format!(
-        "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl={}&f.sid={}&hl=en&_reqid={}&rt=c",
+        "{}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl={}&f.sid={}&hl=en&_reqid={}&rt=c",
+        state.google,
         urlencoding::encode(&bl),
         urlencoding::encode(&f_sid),
         req_id
@@ -215,7 +226,7 @@ async fn send_gemini_prompt(
     );
     headers.insert(
         COOKIE,
-        HeaderValue::from_str(&state.cookie_header).map_err(|e| e.to_string())?,
+        HeaderValue::from_str(&cookie_header).map_err(|e| e.to_string())?,
     );
 
     let mut resp = state
@@ -303,13 +314,54 @@ async fn ask(state: &AppState, prompt: &str, mut grew: impl FnMut(&str) -> bool)
     if first.is_ok() || began {
         return first;
     }
-    *state.tokens.write().await = fetch_session_tokens(&state.http, &state.cookie_header).await?;
+    let cookie_header = state.cookie_header.read().await.clone();
+    if cookie_header.is_empty() {
+        return first;
+    }
+    *state.tokens.write().await = fetch_session_tokens(&state.http, &state.google, &cookie_header).await?;
     send_gemini_prompt(state, prompt, grew).await
 }
 
 fn failed(status: StatusCode, why: &str) -> Response {
     let body = json!({"error": {"message": why, "type": "bridge_error"}});
     (status, Json(body)).into_response()
+}
+
+const NO_LOGIN: &str = "There is no Gemini login yet. Run on your computer: gemini-bridge cookies setup";
+
+/// Whether the login still works. Gemini gives the token SNlM0e only to somebody who is signed in.
+async fn session(State(state): State<Arc<AppState>>) -> Response {
+    let cookie_header = state.cookie_header.read().await.clone();
+    if cookie_header.is_empty() {
+        return Json(json!({"signed_in": false})).into_response();
+    }
+    match fetch_session_tokens(&state.http, &state.google, &cookie_header).await {
+        Ok(tokens) => Json(json!({"signed_in": tokens.snlm0e.is_some()})).into_response(),
+        Err(why) => failed(StatusCode::BAD_GATEWAY, &why),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewLogin {
+    cookie_header: String,
+}
+
+/// Takes a new login, but only one that works.
+async fn renew_session(State(state): State<Arc<AppState>>, Json(new): Json<NewLogin>) -> Response {
+    let cookie_header = new.cookie_header.trim();
+    if cookie_header.is_empty() || HeaderValue::from_str(cookie_header).is_err() {
+        return failed(StatusCode::BAD_REQUEST, "That is no login");
+    }
+    match fetch_session_tokens(&state.http, &state.google, cookie_header).await {
+        Ok(tokens) if tokens.snlm0e.is_some() => {
+            *state.cookie_header.write().await = cookie_header.to_string();
+            *state.tokens.write().await = tokens;
+            println!("[RustGeminiBridge] There is a new Gemini login.");
+            Json(json!({"signed_in": true})).into_response()
+        }
+        Ok(_) => failed(StatusCode::BAD_REQUEST, "Gemini does not accept this login, so the old one was kept"),
+        Err(why) => failed(StatusCode::BAD_GATEWAY, &why),
+    }
 }
 
 static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -410,26 +462,51 @@ async fn stream(state: Arc<AppState>, req: ChatRequest, prompt: String, id: Stri
     ([("content-type", "text/event-stream"), ("cache-control", "no-cache")], Body::from_stream(body)).into_response()
 }
 
+fn routes(state: Arc<AppState>) -> Router {
+    let protected_v1 = Router::new()
+        .route("/models", get(list_models))
+        .route("/chat/completions", post(chat_completions))
+        .route("/session", get(session).post(renew_session))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(20 * 1024 * 1024));
+
+    Router::new()
+        .route("/", get(health))
+        .nest("/v1", protected_v1)
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    if arguments.first().is_some_and(|first| first == "cookies") {
+        if let Err(why) = cookies::command(arguments.get(1).map(String::as_str)).await {
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let file_cfg: Option<CookieConfig> = fs::read_to_string("gemini_cookies.json")
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
-    let cookie_header = env::var("COOKIE_HEADER").unwrap_or_else(|_| {
-        let cfg = file_cfg
-            .as_ref()
-            .expect("Set COOKIE_HEADER env var or provide gemini_cookies.json");
-        if !cfg.cookie_header.trim().is_empty() {
-            cfg.cookie_header.trim().to_string()
-        } else {
+    // Without a login the server waits until the computer of the user sends one.
+    let cookie_header = env::var("COOKIE_HEADER").unwrap_or_else(|_| match &file_cfg {
+        Some(cfg) if !cfg.cookie_header.trim().is_empty() => cfg.cookie_header.clone(),
+        Some(cfg) if !cfg.psid.trim().is_empty() => {
             let mut h = format!("__Secure-1PSID={}", cfg.psid.trim());
             if !cfg.psidts.trim().is_empty() {
                 h.push_str(&format!("; __Secure-1PSIDTS={}", cfg.psidts.trim()));
             }
             h
         }
+        _ => String::new(),
     });
+    let cookie_header = cookie_header.trim().to_string();
 
     // Without a key anyone could use this account, so there is no default.
     let api_key = env::var("API_KEY")
@@ -450,40 +527,113 @@ async fn main() {
         .build()
         .expect("Failed to build HTTP client");
 
-    println!("[RustGeminiBridge] Fetching session metadata...");
-    let tokens = fetch_session_tokens(&http, &cookie_header)
-        .await
-        .expect("Startup metadata fetch failed");
-    println!(
-        "[RustGeminiBridge] Ready (bl={}, SNlM0e={})! Listening on http://{}",
-        tokens.bl,
-        tokens.snlm0e.is_some(),
-        bind_addr
-    );
+    let google = "https://gemini.google.com".to_string();
+    let tokens = if cookie_header.is_empty() {
+        println!("[RustGeminiBridge] {NO_LOGIN}");
+        SessionTokens::default()
+    } else {
+        println!("[RustGeminiBridge] Fetching session metadata...");
+        let tokens = fetch_session_tokens(&http, &google, &cookie_header)
+            .await
+            .expect("Startup metadata fetch failed");
+        println!("[RustGeminiBridge] bl={}, SNlM0e={}", tokens.bl, tokens.snlm0e.is_some());
+        tokens
+    };
+    println!("[RustGeminiBridge] Listening on http://{bind_addr}");
 
     let state = Arc::new(AppState {
         http,
-        cookie_header,
+        google,
+        cookie_header: RwLock::new(cookie_header),
         api_key,
         tokens: RwLock::new(tokens),
     });
 
-    let protected_v1 = Router::new()
-        .route("/models", get(list_models))
-        .route("/chat/completions", post(chat_completions))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        ))
-        .layer(DefaultBodyLimit::max(20 * 1024 * 1024));
-
-    let app = Router::new()
-        .route("/", get(health))
-        .nest("/v1", protected_v1)
-        .with_state(state);
-
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
         .expect("Failed to bind port");
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, routes(state)).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        address
+    }
+
+    /// Plays Gemini: only the login "good" is signed in, and "down" gets an error.
+    async fn fake_gemini() -> String {
+        let page = |headers: HeaderMap| async move {
+            match headers.get(COOKIE).and_then(|c| c.to_str().ok()).unwrap_or_default() {
+                "good" => (StatusCode::OK, r#"{"SNlM0e":"token","cfb2h":"build"}"#),
+                "down" => (StatusCode::SERVICE_UNAVAILABLE, ""),
+                _ => (StatusCode::OK, r#"{"cfb2h":"build"}"#),
+            }
+        };
+        let answer = |headers: HeaderMap| async move {
+            assert_eq!(headers[COOKIE], "good");
+            let inner = json!([null, null, null, null, [["id", ["Hello!"]]]]).to_string();
+            json!([["wrb.fr", null, inner]]).to_string()
+        };
+        let path = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
+        serve(Router::new().route("/app", get(page)).route(path, post(answer))).await
+    }
+
+    #[tokio::test]
+    async fn a_new_login_is_taken_without_a_restart_but_only_when_it_works() {
+        let state = Arc::new(AppState {
+            http: Client::new(),
+            google: fake_gemini().await,
+            cookie_header: RwLock::new(String::new()),
+            api_key: "key".into(),
+            tokens: RwLock::new(SessionTokens::default()),
+        });
+        let server = serve(routes(state.clone())).await;
+        let http = Client::new();
+        let session = format!("{server}/v1/session");
+        let send = |key: &str, login: &str| {
+            let body = json!({"cookie_header": login}).to_string();
+            http.post(&session).bearer_auth(key).header(CONTENT_TYPE, "application/json").body(body).send()
+        };
+        let signed_in = || async {
+            let text = http.get(&session).bearer_auth("key").send().await.unwrap().text().await.unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["signed_in"].clone()
+        };
+        let chat = || async {
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "Hi"}]}).to_string();
+            let request = http.post(format!("{server}/v1/chat/completions")).bearer_auth("key");
+            let answer = request.header(CONTENT_TYPE, "application/json").body(body).send().await.unwrap();
+            (answer.status().as_u16(), answer.text().await.unwrap())
+        };
+
+        // Nobody has signed in yet.
+        assert_eq!(signed_in().await, false);
+        let (status, text) = chat().await;
+        assert!(status == 502 && text.contains("cookies setup"), "{status} {text}");
+
+        // A stranger can neither look nor send.
+        assert_eq!(http.get(&session).send().await.unwrap().status(), 401);
+        assert_eq!(send("wrong", "good").await.unwrap().status(), 401);
+        assert_eq!(signed_in().await, false);
+
+        assert_eq!(send("key", "good").await.unwrap().status(), 200);
+        assert_eq!(signed_in().await, true);
+        let (status, text) = chat().await;
+        assert!(status == 200 && text.contains("Hello!"), "{status} {text}");
+
+        // What does not work never replaces what does.
+        for (login, status) in [("old", 400), ("", 400), ("bad\nline", 400), ("down", 502)] {
+            assert_eq!(send("key", login).await.unwrap().status(), status, "{login:?}");
+            assert_eq!(*state.cookie_header.read().await, "good");
+        }
+
+        // An outage of Gemini does not look like an ended login.
+        *state.cookie_header.write().await = "down".into();
+        assert_eq!(http.get(&session).bearer_auth("key").send().await.unwrap().status(), 502);
+    }
 }
