@@ -1,4 +1,4 @@
-FROM rust:slim AS builder
+FROM rust:slim-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
