@@ -27,7 +27,8 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::time::sleep;
 
 #[derive(Deserialize)]
 struct CookieConfig {
@@ -57,6 +58,7 @@ struct AppState {
     cookie_header: RwLock<String>,
     api_key: String,
     tokens: RwLock<SessionTokens>,
+    gemini_lock: Mutex<()>,
 }
 
 async fn auth_middleware(
@@ -319,14 +321,25 @@ async fn list_models() -> Json<Value> {
 
 /// Like `send_gemini_prompt`, once more with a fresh session if nothing came.
 async fn ask(state: &AppState, prompt: &str, mut grew: impl FnMut(&str) -> bool) -> Result<String, String> {
+    let _guard = state.gemini_lock.lock().await;
     let mut began = false;
     let first = send_gemini_prompt(state, prompt, |text| {
         began = true;
         grew(text)
     })
     .await;
-    if first.is_ok() || began {
-        return first;
+    match &first {
+        Ok(_) => return first,
+        Err(_) if began => return first,
+        Err(err) if err.contains("429") => {
+            sleep(Duration::from_secs(8)).await;
+            let retry = send_gemini_prompt(state, prompt, &mut grew).await;
+            if retry.is_ok() {
+                return retry;
+            }
+            return retry;
+        }
+        Err(_) => {}
     }
     let cookie_header = state.cookie_header.read().await.clone();
     if cookie_header.is_empty() {
@@ -560,6 +573,7 @@ async fn main() {
         cookie_header: RwLock::new(cookie_header),
         api_key,
         tokens: RwLock::new(tokens),
+        gemini_lock: Mutex::new(()),
     });
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
@@ -605,6 +619,7 @@ mod tests {
             cookie_header: RwLock::new(String::new()),
             api_key: "key".into(),
             tokens: RwLock::new(SessionTokens::default()),
+        gemini_lock: Mutex::new(()),
         });
         let server = serve(routes(state.clone())).await;
         let http = Client::new();
